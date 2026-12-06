@@ -50,7 +50,7 @@
 <body>
 <header>
   <h1>🌼 花しらべ</h1>
-  <p>日付を決めて写真を選ぶと、花が写った写真を見つけて名前を調べます</p>
+  <p>選んだ写真から、花が写っているものを見つけて名前を調べます</p>
 </header>
 <main>
 
@@ -74,26 +74,24 @@
 </section>
 
 <section>
-  <h2>② 調べる日</h2>
-  <input id="date" type="date">
-  <p class="hint">選んだ写真のうち、この日に撮影されたものだけを調べます。</p>
-</section>
-
-<section>
-  <h2>③ 写真を選ぶ</h2>
+  <h2>② 写真を選ぶ</h2>
   <div class="row">
     <label class="btn" for="files">📷 写真を選ぶ（端末／Googleフォト）</label>
     <button class="sub" id="pickerBtn">Googleフォトピッカー</button>
   </div>
   <input id="files" type="file" accept="image/*" multiple hidden>
-  <p class="hint">「写真を選ぶ」は、スマホなら開いた画面からGoogleフォトの写真もそのまま選べます（その日の写真を全選択がおすすめ）。「Googleフォトピッカー」はGoogleのAPI経由で読み込む方式で、クライアントIDの設定が必要です。</p>
+  <p class="hint">「写真を選ぶ」は、スマホなら開いた画面からGoogleフォトの写真もそのまま選べます（まとめて選べます）。「Googleフォトピッカー」はGoogleのAPI経由で読み込む方式で、クライアントIDの設定が必要です。</p>
   <div id="status"></div>
   <div id="bar"><i></i></div>
 </section>
 
 <section id="results" hidden>
-  <h2>④ 結果</h2>
-  <div id="found"></div>
+  <h2>③ 結果</h2>
+  <div class="row" id="saveRow" hidden>
+    <button id="saveHtml">💾 結果を保存（写真つきHTML）</button>
+    <button class="sub" id="saveCsv">CSVで保存</button>
+  </div>
+  <div id="found" style="margin-top:10px"></div>
   <details class="none" id="noneBox" hidden>
     <summary id="noneSum"></summary>
     <div class="thumbs" id="noneThumbs"></div>
@@ -134,7 +132,6 @@ function ymd(d) {
   const p = (n) => String(n).padStart(2, '0');
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
 }
-$('date').value = ymd(new Date());
 
 function setStatus(t, isErr) {
   const el = $('status');
@@ -281,19 +278,16 @@ $('files').addEventListener('change', async (e) => {
   if (!files.length) return;
   if (!checkKey()) return;
   setStatus(`${files.length}枚を確認中…`);
-  const target = $('date').value;
   const items = [];
-  let noDate = 0;
   for (let i = 0; i < files.length; i++) {
     const f = files[i];
     let d = await readExifDate(f);
-    let src = 'EXIF';
-    if (!d) { d = f.lastModified ? new Date(f.lastModified) : null; src = '更新日時'; noDate++; }
-    items.push({ name: f.name, date: d, src, getBlob: async () => f });
+    if (!d) d = f.lastModified ? new Date(f.lastModified) : null;
+    items.push({ name: f.name, date: d, getBlob: async () => f });
     setProgress((i + 1) / files.length);
   }
   setProgress(null);
-  await analyze(items, target, files.length, noDate);
+  await analyze(items);
 });
 
 /* ---------- Googleフォトピッカー ---------- */
@@ -333,7 +327,6 @@ async function gfetch(url, token, opt = {}) {
 $('pickerBtn').addEventListener('click', async () => {
   try {
     if (!checkKey()) return;
-    const target = $('date').value;
     setStatus('Googleにログインしています…');
     await loadGis();
     const token = await getGoogleToken();
@@ -343,7 +336,7 @@ $('pickerBtn').addEventListener('click', async () => {
     // ポップアップがブロックされないよう、ユーザー操作の直後に開く
     const win = window.open(ses.pickerUri + '/autoclose', '_blank');
     if (!win) setStatus('ポップアップが開けませんでした。次のURLを開いてください:\n' + ses.pickerUri, true);
-    else setStatus(`Googleフォトが開きます。${target} の写真を選んで「完了」を押してください…`);
+    else setStatus('Googleフォトが開きます。調べたい写真を選んで「完了」を押してください…');
 
     const interval = parseFloat(ses.pollingConfig?.pollInterval) * 1000 || 3000;
     const deadline = Date.now() + (parseFloat(ses.pollingConfig?.timeoutIn) * 1000 || 600000);
@@ -372,7 +365,7 @@ $('pickerBtn').addEventListener('click', async () => {
         src: 'Googleフォト',
         getBlob: async () => (await gfetch(m.mediaFile.baseUrl + '=w1600-h1600', token)).blob()
       }));
-    try { await analyze(items, target, list.length, 0); }
+    try { await analyze(items); }
     finally { fetch('https://photospicker.googleapis.com/v1/sessions/' + ses.id, { method: 'DELETE', headers: { Authorization: 'Bearer ' + token } }).catch(() => {}); }
   } catch (e) {
     console.error(e);
@@ -393,51 +386,57 @@ function checkKey() {
   return true;
 }
 
-async function analyze(items, targetStr, totalPicked, noDateCount) {
-  const hits = items.filter((it) => it.date && ymd(it.date) === targetStr);
+let saved = [];   // 保存用: {name, date, r, thumb}
+
+async function analyze(items) {
+  items = items.slice().sort((x, y) => (x.date || 0) - (y.date || 0));
+  if (items.length > 40 && !confirm(`${items.length}枚を調べます。枚数に応じてAPI料金がかかりますが、よろしいですか？`)) {
+    setStatus('中止しました。'); return;
+  }
+  saved = [];
   $('results').hidden = false;
+  $('saveRow').hidden = true;
   $('found').innerHTML = '';
   $('noneBox').hidden = true; $('skipBox').hidden = true;
   $('noneThumbs').innerHTML = '';
-
-  const others = items.length - hits.length;
-  if (!hits.length) {
-    setStatus(`選んだ${totalPicked}枚の中に ${targetStr} に撮影された写真はありませんでした。日付か選んだ写真を確認してください。`, true);
-    return;
-  }
-  let msg = `${totalPicked}枚中、${targetStr} の写真は${hits.length}枚。花を調べています…`;
-  if (noDateCount) msg += `\n（撮影日が読めず更新日時で判定したもの: ${noDateCount}枚）`;
+  const msg = `${items.length}枚の写真から花を調べています…`;
   setStatus(msg);
 
-  const results = new Array(hits.length);
+  const results = new Array(items.length);
   let next = 0, doneN = 0;
   const failed = [];
   const worker = async () => {
     while (true) {
       const i = next++;
-      if (i >= hits.length) return;
-      const it = hits[i];
+      if (i >= items.length) return;
+      const it = items[i];
       try {
         const small = await toJpegBlob(await it.getBlob());
         const b64 = await blobToBase64(small);
         const r = await callClaude(b64, it.date);
         results[i] = { it, r, url: URL.createObjectURL(small) };
-        if (r.has_flower) addCard(results[i]);
+        if (r.has_flower) {
+          const thumb = 'data:image/jpeg;base64,' + await blobToBase64(await toJpegBlob(small, 480));
+          saved.push({ name: it.name, date: it.date, r, thumb });
+          addCard(results[i]);
+        }
       } catch (e) {
         failed.push(`${it.name}: ${e.message}`);
         results[i] = { it, err: e.message };
       }
       doneN++;
-      setProgress(doneN / hits.length);
-      setStatus(`${msg}\n判定済み ${doneN}/${hits.length}`);
+      setProgress(doneN / items.length);
+      setStatus(`${msg}\n判定済み ${doneN}/${items.length}`);
     }
   };
   await Promise.all([worker(), worker(), worker()]);
   setProgress(null);
 
-  const flowerN = results.filter((x) => x && x.r && x.r.has_flower).length;
+  const flowerN = saved.length;
   const noneArr = results.filter((x) => x && x.r && !x.r.has_flower);
-  setStatus(`完了: ${hits.length}枚中、花が写っていたのは${flowerN}枚です。` + (failed.length ? `\n判定できなかった写真が${failed.length}枚あります。` : ''), false);
+  saved.sort((x, y) => (x.date || 0) - (y.date || 0));
+  setStatus(`完了: ${items.length}枚中、花が写っていたのは${flowerN}枚です。` + (failed.length ? `\n判定できなかった写真が${failed.length}枚あります。` : ''), false);
+  $('saveRow').hidden = flowerN === 0;
 
   if (noneArr.length) {
     $('noneBox').hidden = false;
@@ -453,11 +452,53 @@ async function analyze(items, targetStr, totalPicked, noDateCount) {
   if (!flowerN) $('found').innerHTML = '<p class="hint">花が写っている写真は見つかりませんでした。</p>';
 }
 
+/* ---------- 保存 ---------- */
+function stamp() {
+  const d = new Date(), p = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}_${p(d.getHours())}${p(d.getMinutes())}`;
+}
+function fmtDate(d) {
+  if (!d) return '';
+  const p = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+function download(blob, filename) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+}
+$('saveHtml').onclick = () => {
+  const rows = saved.map((e) => {
+    const fl = e.r.flowers.map((f) => `<div class="f"><b>${esc(f.name_ja || '不明')}</b>（確度 ${Math.round(+f.confidence || 0)}%）<br><i>${esc(f.scientific || '')}</i>${f.family ? '（' + esc(f.family) + '）' : ''}` +
+      `${f.reason ? '<br>' + esc(f.reason) : ''}${(f.alternatives && f.alternatives.length) ? '<br>他の候補: ' + f.alternatives.map(esc).join('、') : ''}</div>`).join('');
+    return `<div class="c"><img src="${e.thumb}"><div>${fl}<small>${esc(fmtDate(e.date))} ${esc(e.name)}</small></div></div>`;
+  }).join('\n');
+  const html = `<!DOCTYPE html><html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>花しらべ 結果 ${stamp()}</title>
+<style>body{font-family:system-ui,"Hiragino Sans","Noto Sans JP",sans-serif;max-width:720px;margin:0 auto;padding:12px;color:#1d2b1d}h1{color:#2e7d32;font-size:20px}
+.c{display:flex;gap:12px;border:1px solid #d7ddd7;border-radius:10px;padding:10px;margin:10px 0}.c img{width:140px;height:140px;object-fit:cover;border-radius:8px;flex:none}
+.f{margin-bottom:8px;font-size:14px}small{color:#667}</style></head><body><h1>🌼 花しらべ 結果（${saved.length}件）</h1><p><small>AIによる推定です。作成: ${esc(fmtDate(new Date()))}</small></p>
+${rows}</body></html>`;
+  download(new Blob([html], { type: 'text/html' }), `花しらべ_${stamp()}.html`);
+};
+$('saveCsv').onclick = () => {
+  const q = (v) => '"' + String(v ?? '').replace(/"/g, '""') + '"';
+  const lines = [['ファイル名', '撮影日時', '和名', '学名', '科', '確度', '他の候補', '特徴'].map(q).join(',')];
+  saved.forEach((e) => e.r.flowers.forEach((f) => lines.push([
+    e.name, fmtDate(e.date), f.name_ja, f.scientific, f.family, Math.round(+f.confidence || 0),
+    (f.alternatives || []).join('、'), f.reason
+  ].map(q).join(','))));
+  download(new Blob(['\ufeff' + lines.join('\r\n')], { type: 'text/csv' }), `花しらべ_${stamp()}.csv`);
+};
+
 function esc(s) { const d = document.createElement('div'); d.textContent = s == null ? '' : String(s); return d.innerHTML; }
 function addCard({ it, r, url }) {
   const card = document.createElement('div');
   card.className = 'card';
-  const time = it.date ? it.date.toTimeString().slice(0, 5) : '';
+  const time = fmtDate(it.date);
   const fl = r.flowers.map((f) => {
     const c = Math.max(0, Math.min(100, Math.round(+f.confidence || 0)));
     const cls = c >= 75 ? 'hi' : c >= 45 ? 'mid' : 'lo';
