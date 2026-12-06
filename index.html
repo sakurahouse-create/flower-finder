@@ -119,7 +119,9 @@ const store = {
 $('apiKey').value = store.get('ff_apiKey');
 $('model').value = store.get('ff_model', 'claude-sonnet-5-5');
 if (!$('model').value) $('model').value = 'claude-sonnet-5-5';
-$('clientId').value = store.get('ff_clientId');
+const DEFAULT_CLIENT_ID = '705239928948-3j1mm0u2ia4j82cah5ke8q413bvng26c.apps.googleusercontent.com';
+const getClientId = () => store.get('ff_clientId') || DEFAULT_CLIENT_ID;
+$('clientId').value = getClientId();
 if (!$('apiKey').value) $('settings').open = true;
 $('saveSettings').onclick = () => {
   store.set('ff_apiKey', $('apiKey').value.trim());
@@ -308,7 +310,7 @@ function loadGis() {
   return gisLoaded;
 }
 function getGoogleToken() {
-  const clientId = store.get('ff_clientId');
+  const clientId = getClientId();
   if (!clientId) throw new Error('設定でGoogleクライアントIDを入力してください');
   return new Promise((res, rej) => {
     const tc = google.accounts.oauth2.initTokenClient({
